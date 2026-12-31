@@ -13,10 +13,12 @@ from jetlink import parallax_wire as px
 from openpilot.selfdrive.modeld.jetlink.prepare import WarpPreparation
 from openpilot.selfdrive.modeld.jetlink.contracts import model_name, parse_outputs
 from openpilot.selfdrive.modeld.jetlink.inputs import fill_inputs
-from openpilot.selfdrive.modeld.model_join import may_join
+from openpilot.selfdrive.modeld.model_join import may_join, may_join_warm
 from openpilot.selfdrive.modeld.parallax import PARALLAX_SHA
 
 MODEL_STATUS = Path('/dev/shm/carrot-jetlink-model.json')
+WARM_JOIN_FRAMES = 100
+WARM_FRAME = 0.050
 
 
 def make_warp_inputs():
@@ -326,6 +328,14 @@ class JoiningModel:
   priming = None
   primed_noo = None
   camera_frame = None
+  noo_motion = None
+  warm_join_enabled = False
+  warm_join_allowed = False
+  shadow_streak = 0
+  shadow_reset = True
+  shadow_pool = None
+  shadow_future = None
+  shadow_started = 0.
 
   def __init__(self, small, width, height):
     from openpilot.selfdrive.modeld.parse_model_outputs import Parser
@@ -354,6 +364,7 @@ class JoiningModel:
     self.usbgpu = False
     self.vision_input_names = ['img', 'big_img']
     self.parallax_input = None
+    self.noo_motion = None
     self.packed = np.zeros(SPEC.packed_nelem, np.float32)
     self.spec = SPEC
     self.views = {name: a.reshape(shape) for (name, shape), a in zip(
@@ -361,6 +372,13 @@ class JoiningModel:
     self.prev_desire = np.zeros(8, np.float32)
     self.frame = 0
     self.join_allowed = False
+    self.warm_join_enabled = False
+    self.warm_join_allowed = False
+    self.shadow_streak = 0
+    self.shadow_reset = True
+    self.shadow_pool = None
+    self.shadow_future = None
+    self.shadow_started = 0.
     self.next_join = 0.
     self.next_status = 0.
     self.ready = False
@@ -368,6 +386,19 @@ class JoiningModel:
     self.error = ''
     self.small_runs = 0
     self.last_slow_log = 0.
+
+  @property
+  def uses_parallax(self):
+    return self.client is not None and (
+      self.spec.sha256 == PARALLAX_SHA or getattr(self.client, 'local_session', None) is not None
+    )
+
+  @property
+  def uses_noo(self):
+    if self.client is None:
+      return False
+    local = getattr(self.client, 'local_session', None)
+    return (px.V8 and self.spec.sha256 == PARALLAX_SHA) or (local is not None and local.noo is not None)
 
   def bind_io(self, io):
     self.status_input = io.watch(state, .5)
@@ -379,12 +410,16 @@ class JoiningModel:
     tmp.write_text(json.dumps(record))
     os.replace(tmp, MODEL_STATUS)
 
-  def update(self, sm, metadata):
+  def update(self, sm, metadata, *, desire=0, warm_join_enabled=None):
     self.camera_frame = getattr(metadata, 'frame_id', None)
     self.source_sof = metadata.timestamp_sof if self.phase_enabled else 0
     now = time.monotonic()
-    self.join_allowed = may_join(now, {k: sm[k] for k in ('carState', 'selfdriveState', 'carControl')},
-                                {k: sm.valid[k] and sm.alive[k] for k in ('carState', 'selfdriveState', 'carControl')}, sm.recv_time)
+    msgs = {k: sm[k] for k in ('carState', 'selfdriveState', 'carControl')}
+    valid = {k: sm.valid[k] and sm.alive[k] for k in ('carState', 'selfdriveState', 'carControl')}
+    self.join_allowed = may_join(now, msgs, valid, sm.recv_time)
+    if warm_join_enabled is not None:
+      self.warm_join_enabled = bool(warm_join_enabled)
+    self.warm_join_allowed = may_join_warm(self.warm_join_enabled, now, msgs, valid, sm.recv_time, desire=desire)
     cs, cc, sd = sm['carState'], sm['carControl'], sm['selfdriveState']
     self.prewarm_allowed = (self.warp_cache_enabled and self.join_allowed and
                             str(getattr(cs, 'gearShifter', '')) == 'park' and cs.standstill and abs(cs.vEgo) < .01 and
@@ -403,6 +438,90 @@ class JoiningModel:
 
   def set_nav_metadata(self, value):
     self.nav_metadata = value
+
+  def _reset_shadow(self):
+    self.shadow_streak = 0
+    self.shadow_reset = True
+    self.shadow_future = None
+    self.shadow_started = 0.
+
+  def _close_client(self, *, write_fault=False, retry_delay=5.):
+    if self.client is not None:
+      local_session = getattr(self.client, 'local_session', None)
+      if local_session is not None:
+        local_session.reset()
+      self.client.close()
+      self.client = None
+    self._reset_shadow()
+    if write_fault and self.active:
+      # Existing commIssue event requests disengagement even if local
+      # inference recovers immediately; never silently switch under control.
+      FAULT.write_text(str(time.monotonic()))
+      self._reset_small()
+    self.active = False
+    self.next_join = time.monotonic() + retry_delay
+    self.next_status = 0
+
+  def _collect_shadow(self, cloudlog):
+    """Collect a completed shadow frame; returns True if client is idle and ready."""
+    if self.shadow_future is None:
+      return True
+    if not self.shadow_future.done():
+      self.shadow_streak = 0
+      return False
+    future = self.shadow_future
+    self.shadow_future = None
+    try:
+      result, elapsed = future.result()
+    except Exception as exc:
+      cloudlog.warning('Jetlink shadow frame failed; retrying connection: %s', exc)
+      self.error = str(exc)
+      self._close_client(write_fault=False, retry_delay=5.)
+      return False
+    self.shadow_reset = False
+    if 'prev_feat' in self.views:
+      self.views['prev_feat'][:] = result[self.spec.output_slices['hidden_state']]
+    if elapsed <= WARM_FRAME:
+      self.shadow_streak += 1
+    else:
+      self.shadow_streak = 0
+    return True
+
+  def _submit_shadow(self, bufs, transforms, inputs, cloudlog):
+    """Submit one non-blocking shadow frame while the internal model drives."""
+    try:
+      self.frame = (self.frame + 1) & 0xFFFFFFFF
+      fill_inputs(self.views, inputs, self.prev_desire)
+      if self.spec.sha256 == PARALLAX_SHA:
+        pending, self.parallax_input = self.parallax_input, None
+        sample = pending() if pending is not None else None
+        wire = self.packed[self.spec.packed_nelem:]
+        wire[:px.MOTION] = 0 if sample is None else sample
+        if px.V8:
+          self.noo.pack(wire, getattr(self, 'nav_metadata', None), self.noo_motion)
+      else:
+        self.parallax_input = None
+      images = np.ascontiguousarray(self.warp(bufs, transforms, output_buffer=None))
+      packed_copy = self.packed.copy()
+      map_options = {'nav_metadata': getattr(self, 'nav_metadata', None)} if getattr(self.client, 'deferred_nav', False) else {}
+      frame = self.frame
+      reset = self.shadow_reset
+      source_sof = self.source_sof
+      client = self.client
+      if self.shadow_pool is None:
+        self.shadow_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='jetlink-shadow')
+
+      def _run():
+        started = time.monotonic()
+        output = client.infer(images, packed_copy, frame, reset, source_sof=source_sof, **map_options)
+        return output, time.monotonic() - started
+
+      self.shadow_started = time.monotonic()
+      self.shadow_future = self.shadow_pool.submit(_run)
+    except Exception as exc:
+      cloudlog.warning('Jetlink shadow submit failed; retrying connection: %s', exc)
+      self.error = str(exc)
+      self._close_client(write_fault=False, retry_delay=5.)
 
   def _reset_small(self):
     if hasattr(self.small, 'reset'):
@@ -452,8 +571,9 @@ class JoiningModel:
         self.next_join = time.monotonic() + 30
         cloudlog.exception('Jetlink warp prime failed; retaining internal model')
       self.priming = None
+    join_eligible = self.join_allowed or self.warm_join_enabled
     if (self.warp is None and self.priming is None and self.small_runs >= 3 and self.ready and
-        self.join_allowed and time.monotonic() >= self.next_join):
+        join_eligible and time.monotonic() >= self.next_join):
       try:
         if self.preparation is None:
           cloudlog.warning('Jetlink warp preparation starting after %d internal outputs', self.small_runs)
@@ -483,11 +603,11 @@ class JoiningModel:
           self.preparation = None
         self.error = str(exc)
         self.next_join = time.monotonic() + 30
-    if self.connection is not None and not (self.ready and self.join_allowed):
+    if self.connection is not None and not (self.ready and join_eligible):
       self.connection.close()
       self.connection = None
     if (self.warp is not None and self.client is None and self.small_runs >= 3 and
-        self.ready and self.join_allowed and time.monotonic() >= self.next_join):
+        self.ready and join_eligible and time.monotonic() >= self.next_join):
       try:
         if self.connection is None:
           self.connection = ClientConnection()
@@ -504,6 +624,7 @@ class JoiningModel:
             self.views.update(self.noo.views)
           self.prev_desire[:] = 0
           self.reset = True
+          self._reset_shadow()
       except Exception as exc:
         if self.client is not None:
           self.client.close()
@@ -511,10 +632,37 @@ class JoiningModel:
         self.connection = None
         self.error = str(exc)
         self.next_join = time.monotonic() + 5
+    run_active = False
     if self.client is not None:
+      if self.active:
+        run_active = True
+      else:
+        shadow_idle = self._collect_shadow(cloudlog)
+        if self.client is not None and shadow_idle:
+          if self.join_allowed:
+            self.reset = True
+            self._reset_shadow()
+            run_active = True
+          elif self.warm_join_enabled and self.shadow_streak >= WARM_JOIN_FRAMES and self.warm_join_allowed:
+            cloudlog.warning('Jetlink warm join while driving after %d shadow frames: %s',
+                             self.shadow_streak, model_name(self.spec))
+            self.reset = False
+            local_session = getattr(self.client, 'local_session', None)
+            if local_session is not None:
+              local_session.reset()
+            self._reset_shadow()
+            run_active = True
+          elif self.warm_join_enabled:
+            self._submit_shadow(bufs, transforms, inputs, cloudlog)
+    if run_active and self.client is not None:
+      local_session = getattr(self.client, 'local_session', None)
       try:
         self.frame = (self.frame + 1) & 0xFFFFFFFF
         started = time.monotonic()
+        if self.reset and local_session is not None:
+          local_session.reset()
+        local_ctx = {'sample': None, 'traffic': None, 'command': None, 'route': None, 'prepared': None, 'ran': False}
+
         # Same-frame CPU context only; Warp drains this submission even if
         # preparation fails, before the existing local-model fallback runs.
         def prepare():
@@ -526,6 +674,13 @@ class JoiningModel:
             wire[:px.MOTION] = 0 if sample is None else sample
             if px.V8:
               self.noo.pack(wire, getattr(self, 'nav_metadata', None), self.noo_motion)
+          elif local_session is not None:
+            pending, self.parallax_input = self.parallax_input, None
+            local_ctx['sample'] = pending() if pending is not None else None
+            local_ctx['traffic'] = self.views['traffic_convention'].copy()
+            local_ctx['command'] = self.views['navigation'].copy() if 'navigation' in self.views else None
+            if local_session.noo is not None:
+              local_ctx['route'] = local_session.noo.active_route(self.views, getattr(self, 'nav_metadata', None))
 
         if os.getenv('JETLINK_CPU_OVERLAP', '1') == '0':
           prepare()
@@ -534,8 +689,18 @@ class JoiningModel:
                            output_buffer=self.client.image_buffer())
         warped = time.monotonic()
         map_options = {'nav_metadata': getattr(self, 'nav_metadata', None)} if getattr(self.client, 'deferred_nav', False) else {}
-        if self.frame_setup is not None and self.spec.sha256 == PARALLAX_SHA:
+        if self.spec.sha256 == PARALLAX_SHA and self.frame_setup is not None:
           map_options['while_waiting'] = self.frame_setup
+        elif local_session is not None:
+          setup_cb = self.frame_setup
+
+          def _while_waiting():
+            if setup_cb is not None:
+              setup_cb()
+            local_ctx['prepared'] = local_session.parallax.prepare(local_ctx['sample'], local_ctx['traffic'])
+            local_ctx['ran'] = True
+
+          map_options['while_waiting'] = _while_waiting
         result = self.client.infer(images, self.packed, self.frame, self.reset, source_sof=self.source_sof, **map_options)
         replied = time.monotonic()
         self.reset = False
@@ -551,9 +716,16 @@ class JoiningModel:
         # As in the generic eGPU runtime, run the full recurrent graph for each
         # received pair. Camera gaps still propagate unchanged into pose validity.
         correction = None
-        if px.V8 and self.spec.sha256 == PARALLAX_SHA:
-          correction = self.noo.predict(result)
-        parsed = parse_outputs(self.parser, self.spec, result)
+        if local_session is not None:
+          if not local_ctx['ran']:
+            local_ctx['prepared'] = local_session.parallax.prepare(local_ctx['sample'], local_ctx['traffic'])
+          px_reply, correction = local_session.process(result, local_ctx['prepared'], local_ctx['command'],
+                                                       self.noo_motion, local_ctx['route'])
+          parsed = parse_outputs(self.parser, self.spec, px_reply)
+        else:
+          if px.V8 and self.spec.sha256 == PARALLAX_SHA:
+            correction = self.noo.predict(result)
+          parsed = parse_outputs(self.parser, self.spec, result)
         if correction is not None:
           parsed['_noo'] = correction
         if os.getenv('SEND_RAW_PRED'):
@@ -569,16 +741,7 @@ class JoiningModel:
       except Exception as exc:
         cloudlog.exception('Jetlink failed; restoring local model')
         self.error = str(exc)
-        self.client.close()
-        self.client = None
-        if self.active:
-          # Existing commIssue event requests disengagement even if local
-          # inference recovers immediately; never silently switch under control.
-          FAULT.write_text(str(time.monotonic()))
-          self._reset_small()
-        self.active = False
-        self.next_join = time.monotonic() + 5
-        self.next_status = 0
+        self._close_client(write_fault=True, retry_delay=5.)
     result = self.small.run(bufs, transforms, inputs, prepare_only)
     if result is not None:
       # Loading the PKL alone leaves its first execution cold (~0.8 s on C4).

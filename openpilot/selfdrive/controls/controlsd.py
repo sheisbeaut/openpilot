@@ -31,6 +31,7 @@ from openpilot.selfdrive.controls.lib.parallax_steering import ParallaxSteering
 from openpilot.selfdrive.controls.lib.ready_follow import ReadyFollow
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
+from openpilot.selfdrive.controls.lib.jetlink_lane_change_boost import LaneChangeBoost, read_jetlink_active
 
 
 from openpilot.common.realtime import DT_CTRL, DT_MDL
@@ -104,6 +105,8 @@ class Controls:
     self.LoC = LongControl(self.CP)
     self.ready_follow = ReadyFollow()
     self.lead_entry = LeadEntryPreview(controller=True) if preview_vehicle(self.CP) else None
+    self.jetlink_lc_boost = LaneChangeBoost()
+    self.jetlink_active_input = None
     self.VM = VehicleModel(self.CP)
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
@@ -230,10 +233,13 @@ class Controls:
       return alpha * val + (1 - alpha) * prev_val
 
     if not CC.latActive:
+      self.jetlink_lc_boost.reset()
       new_desired_curvature = self.curvature
     elif use_px_steering:
+      self.jetlink_lc_boost.reset()
       new_desired_curvature = self.px_steering.target(CS, model_v2.meta, parallax.parallaxCurvature, self.desired_curvature, DT_CTRL)
     elif self.is_vw_meb:
+      self.jetlink_lc_boost.reset()
       # VW MEB(ID.4/ID.5): 기본은 레인리스(raw 모델곡률 = infiniteCable2 동일).
       # carrot 횡플래너가 레인모드 활성(lat_plan.useLaneLines, UseLaneLineSpeed>0 & 차선감지)일 때만
       # 차선기반 lateralPlan 경로를 쓴다(opt-in). 모델 경로 출렁임(차선넘나듦)을 차선 지오메트리로 보완.
@@ -244,13 +250,34 @@ class Controls:
       else:
         new_desired_curvature = float(model_v2.action.desiredCurvature)  # raw 모델곡률 (if2 기본과 동일)
     elif self.lanefull_mode_enabled:
+      self.jetlink_lc_boost.reset()
       if len(lat_plan.curvatures) == 0:
         new_desired_curvature = self.curvature
       else:
         curvature = get_lag_adjusted_curvature(self.CP, CS.vEgo, lat_plan.psis, lat_plan.curvatures, steer_actuator_delay + lat_smooth_seconds, lat_plan.distances)
         new_desired_curvature = smooth_value(curvature, self.desired_curvature, lat_smooth_seconds)
     else:
-      target_curvature = model_v2.action.desiredCurvature
+      boost_gain = self.params.get_int("JetlinkLaneChangeBoost") * 0.01
+      jetlink_active = (bool(self.jetlink_active_input.get(3., False))
+                        if self.jetlink_active_input is not None else read_jetlink_active())
+      lc_starting = (model_v2.meta.laneChangeState == log.LaneChangeState.laneChangeStarting
+                     and model_v2.meta.laneChangeDirection in (log.LaneChangeDirection.left, log.LaneChangeDirection.right)
+                     and not CS.steeringPressed and CS.canValid
+                     and self.sm.valid['modelV2'] and self.sm.alive['modelV2'])
+      if len(model_v2.laneLines) >= 3 and len(model_v2.laneLineProbs) >= 3:
+        lane_x = model_v2.laneLines[1].x
+        left_y = model_v2.laneLines[1].y
+        right_y = model_v2.laneLines[2].y
+        left_prob = float(model_v2.laneLineProbs[1])
+        right_prob = float(model_v2.laneLineProbs[2])
+      else:
+        lane_x = left_y = right_y = ()
+        left_prob = right_prob = 0.0
+      lc_boost = self.jetlink_lc_boost.update(
+        boost_gain, CS.vEgo, jetlink_active, lc_starting, float(model_v2.action.desiredCurvature),
+        lane_x, left_y, right_y, left_prob, right_prob,
+      )
+      target_curvature = model_v2.action.desiredCurvature + lc_boost
       laneless_tau = laneless_curvature_smooth_tau(CS.vEgo, target_curvature, self.desired_curvature)
       new_desired_curvature = smooth_value(target_curvature, self.desired_curvature, laneless_tau)
 
@@ -521,8 +548,10 @@ class Controls:
 
     io = ControlIO()
     self.physical_blinker_hold.bind_cereal(io)
+    self.jetlink_active_input = io.watch(read_jetlink_active, .5)
     self.params = Tuning(io, self.params, live=('AlwaysLateral', 'ImpactDashcamReboot'),
-                         ints=('UseLaneLineCurveSpeed', 'LatSuspendAngleDeg', 'AutoTurnControlSpeedTurn', 'SpeedFromPCM', 'LateralTorqueCustom'),
+                         ints=('UseLaneLineCurveSpeed', 'LatSuspendAngleDeg', 'AutoTurnControlSpeedTurn', 'SpeedFromPCM',
+                               'LateralTorqueCustom', 'JetlinkLaneChangeBoost'),
                          floats=('SteerRatioRate', 'CustomSR', 'LatSmoothSec', 'SteerActuatorDelay', 'StoppingAccel',
                                  'LongTuningKpV', 'LongTuningKiV', 'LongTuningKf', 'LateralTorqueAccelFactor', 'LateralTorqueFriction',
                                  'LateralTorqueKpV', 'LateralTorqueKiV', 'LateralTorqueKf', 'LateralTorqueKd'))

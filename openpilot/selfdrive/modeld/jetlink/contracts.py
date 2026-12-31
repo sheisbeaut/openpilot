@@ -22,6 +22,27 @@ OUTPUT_WIDTHS = {
   'desire_state': (8,),
 }
 
+# Unified Android/App v3 Springbock + Parallax V4.4.6 (+ NOO v8 S2b addons) layout.
+PARALLAX_VISION_SLICE = (18452, 22040)
+HIDDEN_STATE_SLICE = (2066, 18450)
+NOO_ADDONS_SLICES = {
+  'noo_lateral': (22040, 22206),
+  'noo_steer': (22206, 22207),
+  'noo_curb': (22207, 22240),
+}
+NOO_ADDONS_OUTPUT_NELEM = 22240
+NOO_SLICE_NAMES = ('noo_lateral', 'noo_steer', 'noo_curb', 'noo_plan', 'noo_action')
+SPRINGBOCK_ROW_STARTS = {
+  'lane_lines': 0,
+  'lane_lines_prob': 528,
+  'road_edges': 536,
+  'plan': 917,
+  'lead': 1907,
+  'action': 2062,
+  'hidden_state': 2066,
+}
+LOCAL_PARALLAX_OMITTED = ('pad', 'hidden_state', 'parallax_vision', 'noo_lateral', 'noo_steer', 'noo_curb')
+
 
 def slice_range(spec, at):
   if (at.step not in (None, 1) or any(end is not None and type(end) is not int for end in (at.start, at.stop)) or
@@ -31,6 +52,49 @@ def slice_range(spec, at):
   if start >= stop:
     raise ValueError('Empty Jetlink output slice')
   return start, stop
+
+
+def _slice_matches(spec, name, expected):
+  at = spec.output_slices.get(name)
+  if at is None:
+    return False
+  try:
+    return slice_range(spec, at) == expected
+  except ValueError:
+    return False
+
+
+def _slice_start(spec, name):
+  at = spec.output_slices.get(name)
+  if at is None:
+    return None
+  try:
+    return slice_range(spec, at)[0]
+  except ValueError:
+    return None
+
+
+def has_local_parallax(spec):
+  """True for an App/v3 graph exposing Parallax V4.4.6 vision taps (not Jetson's host-side Parallax)."""
+  if spec is None or spec.sha256 == px.MODEL_SHA or spec.output_nelem < PARALLAX_VISION_SLICE[1]:
+    return False
+  return (_slice_matches(spec, 'parallax_vision', PARALLAX_VISION_SLICE) and
+          _slice_matches(spec, 'hidden_state', HIDDEN_STATE_SLICE) and
+          _slice_start(spec, 'lane_lines') == 0 and
+          _slice_start(spec, 'lane_lines_prob') == 528 and
+          _slice_start(spec, 'plan') == 917)
+
+
+def has_local_noo_v8(spec):
+  """True for an App/v3 unified Springbock NOO v8 S2b graph (outputs width 22240)."""
+  if not has_local_parallax(spec):
+    return False
+  if ('nav_map' not in spec.input_shapes or 'navigation' not in spec.input_shapes or
+      spec.output_nelem != NOO_ADDONS_OUTPUT_NELEM):
+    return False
+  if any(_slice_start(spec, name) != start for name, start in SPRINGBOCK_ROW_STARTS.items()):
+    return False
+  return all(_slice_matches(spec, name, expected) for name, expected in NOO_ADDONS_SLICES.items())
 
 
 def validate_model_spec(spec):
@@ -86,6 +150,10 @@ def validate_model_spec(spec):
   action = spec.output_slices.get('action')
   if action is not None and slice_range(spec, action)[1] - slice_range(spec, action)[0] not in (2, 4):
     raise ValueError('Unsupported Jetlink action output')
+  if 'parallax_vision' in spec.output_slices and not has_local_parallax(spec):
+    raise ValueError('Invalid Parallax camera feature contract')
+  if any(name in spec.output_slices for name in NOO_SLICE_NAMES) and not has_local_noo_v8(spec):
+    raise ValueError('Incomplete or invalid NOO v8 output contract')
   if spec.sha256 == px.MODEL_SHA:
     px.validate(spec)
   for pinned in (DEFAULT_SPEC, JETSON_SPEC):
@@ -98,6 +166,10 @@ def model_name(spec):
   from openpilot.selfdrive.modeld.parallax import PARALLAX_SHA
   if spec.sha256 == PARALLAX_SHA:
     return 'Springbock NOO v8 / Parallax V4.4.6' if px.V8 else 'Springbock + Parallax V4.4.6'
+  if has_local_noo_v8(spec):
+    return 'Springbock NOO v8 / Parallax V4.4.6'
+  if has_local_parallax(spec):
+    return 'Springbock + Parallax V4.4.6'
   return _catalog_model_name(spec.sha256, getattr(spec, 'checkpoint', None) or '')
 
 
@@ -113,19 +185,25 @@ def _catalog_model_name(sha256, checkpoint_path):
   return 'Cinque v2' if sha256 == DEFAULT_SPEC.sha256 else f'App model {sha256[:12]}'
 
 
+def _parse_parallax_reply(parser, spec, result, omitted):
+  if result.shape != (px.REPLY,):
+    raise ValueError('Invalid Jetson Parallax reply size')
+  parsed = parser.parse_outputs({name: result[None, at] for name, at in spec.output_slices.items()
+                                 if name not in omitted})
+  if result[px.PREFIX] == px.READY_OBSERVATION:
+    parsed['_ready_forecast'] = result[px.ACTION_END:px.ACTION_END+9]
+    return parsed
+  parsed['_parallax'] = result[px.PREFIX:px.ACTION_END]
+  if result.size > px.ACTION_END:
+    parsed['_parallax_scene'] = result[px.ACTION_END:]
+  return parsed
+
+
 def parse_outputs(parser, spec, result):
   if spec.sha256 == px.MODEL_SHA:
-    if result.shape != (px.REPLY,):
-      raise ValueError('Invalid Jetson Parallax reply size')
-    parsed = parser.parse_outputs({name: result[None, at] for name, at in spec.output_slices.items()
-                                   if name not in ('pad', 'hidden_state')})
-    if result[px.PREFIX] == px.READY_OBSERVATION:
-      parsed['_ready_forecast'] = result[px.ACTION_END:px.ACTION_END+9]
-      return parsed
-    parsed['_parallax'] = result[px.PREFIX:px.ACTION_END]
-    if result.size > px.ACTION_END:
-      parsed['_parallax_scene'] = result[px.ACTION_END:]
-    return parsed
+    return _parse_parallax_reply(parser, spec, result, ('pad', 'hidden_state'))
+  if has_local_parallax(spec) and result.shape == (px.REPLY,):
+    return _parse_parallax_reply(parser, spec, result, LOCAL_PARALLAX_OMITTED)
   # Full outputs take precedence even when another model has the N16 prefix length.
   if result.size != spec.output_nelem and result.size == projection.COUNT:
     # Only the negotiated exact N16 prefix may omit graph-owned features.

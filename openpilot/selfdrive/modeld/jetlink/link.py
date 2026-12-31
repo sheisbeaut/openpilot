@@ -149,6 +149,12 @@ class Client:
       from jetlink import parallax_wire as px
       if self.spec.sha256 == px.MODEL_SHA and hello.get(px.CAPABILITY) != px.SPEC_SHA:
         raise ValueError('Jetlink daemon lacks Parallax support')
+      from openpilot.selfdrive.modeld.jetlink.contracts import has_local_parallax
+      if has_local_parallax(self.spec):
+        from openpilot.selfdrive.modeld.jetlink.local_noo import LocalSession
+        self.local_session = LocalSession(self.spec)
+      else:
+        self.local_session = None
       self.project_output = (os.getenv('JETLINK_COMPACT_REPLY', '1') != '0' and
                              not os.getenv('SEND_RAW_PRED') and projection.eligible(self.spec) and
                              projection.matches(hello.get(projection.IPC_CAPABILITY)))

@@ -478,6 +478,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"CommaPedalEnabled", {PERSISTENT, INT, "0"}},
     {"HardwareC3xLite", {PERSISTENT, INT, "0"}},
     {"JetlinkTransport", {PERSISTENT, INT, "0"}},
+    {"JetlinkJoinDriving", {PERSISTENT, INT, "1"}},
+    {"JetlinkLaneChangeBoost", {PERSISTENT, INT, "100"}},
     {"ShareData", {PERSISTENT, INT, "0"}},
     {"OnnxBsdEnabled", {PERSISTENT, INT, "0"}},
     {"OnnxLaneThreshold", {PERSISTENT, INT, "25"}},

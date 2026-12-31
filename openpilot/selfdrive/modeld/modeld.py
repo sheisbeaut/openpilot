@@ -387,14 +387,15 @@ def main(demo=False):
   # messaging
   pm = PubMaster(["modelV2", "drivingModelData", "cameraOdometry"])
   parallax_enabled = parallax.prepare(cloudlog)
-  if parallax_enabled:
+  parallax_runtime = parallax_enabled or hasattr(model, 'parallax_input')
+  if parallax_runtime:
     from openpilot.selfdrive.modeld.parallax.sensors import Sensors
     from openpilot.selfdrive.modeld.jetlink.noo_readout import apply_readout
     from openpilot.selfdrive.modeld.lane_assist import LaneAssist, Switch as LaneAssistSwitch
     px_sensors = Sensors(messaging, cloudlog)
     lane_assist = LaneAssist()
     lane_switch = LaneAssistSwitch(params)
-  extra_services = ["controlsState"] if parallax_enabled else []
+  extra_services = ["controlsState"] if parallax_runtime else []
   sm = SubMaster(["deviceState", "carState", "roadCameraState", "liveCalibration", "driverMonitoringState", "carControl",
                   "selfdriveState", "livePose", "liveDelay", "carrotMan", "radarState", "navInstructionCarrot", "navRoute", *extra_services])
 
@@ -459,6 +460,7 @@ def main(demo=False):
   DH.params = Tuning(io, DH.params, ints=('LaneChangeNeedTorque', 'LaneChangeBsd', 'LaneLineCheck', 'BlinkerLatchedTurn'),
                      floats=('LaneChangeDelay',), bools=('LaneChangeLeverWait',), interval=1.)
   params = Tuning(io, params, live_ints=('CarrotCruiseMode',), live=('AlwaysLateral',),
+                  ints=('JetlinkJoinDriving',),
                   floats=('SteerActuatorDelay', 'LatSmoothSec', 'LongActuatorDelay', 'VEgoStopping', 'CameraYawTrimDeg'),
                   interval=1.)
   io.start()
@@ -492,9 +494,9 @@ def main(demo=False):
     recv_cpu_ms = (time.thread_time() - receive_cpu) * 1000
     polls, usb_ms, manifest_ms, poll_ms, poll_errors = status_poll.sample
     sm.update(0)
-    if hasattr(model, 'update'):
-      model.update(sm, meta_main)
     desire = DH.desire
+    if hasattr(model, 'update'):
+      model.update(sm, meta_main, desire=desire, warm_join_enabled=params.get_int('JetlinkJoinDriving') == 1)
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["roadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
@@ -549,23 +551,31 @@ def main(demo=False):
     inputs.update(nav_input.update(model, sm, v_ego))
 
     inference_started = time.monotonic()
-    if parallax_enabled:
+    px_model_active = ((parallax_enabled and not getattr(model, 'active', False))
+                       or getattr(model, 'uses_parallax', False) or getattr(model, 'uses_noo', False))
+    if parallax_runtime:
       px_mode = params.get_int('CarrotCruiseMode')
       px_calibrated = use_extra_client and calib_done and not prepare_only
-      if hasattr(model, 'parallax_input'):
-        model.noo_motion = None
-        if parallax.valid_input(1, sm, meta_main, meta_extra, px_calibrated, inference_started):
-          model.noo_motion = (meta_main.frame_id, meta_main.timestamp_eof, parallax.motion_speed(sm['carState']),
-                              sm['controlsState'].curvature)
-        sample = parallax.request(px_mode, sm, meta_main, meta_extra, px_calibrated, inference_started)
-        audio = px_sensors.read_audio(active=sample is not None, defer=getattr(model, 'active', False))
-        model.parallax_input = None
-        if sample is not None:
-          model.parallax_input = partial(px_sensors.prepare, sample, buf_extra, dc.ecam.intrinsics, device_from_calib_euler, audio)
+      if px_model_active:
+        if hasattr(model, 'parallax_input'):
+          model.noo_motion = None
+          if parallax.valid_input(1, sm, meta_main, meta_extra, px_calibrated, inference_started):
+            model.noo_motion = (meta_main.frame_id, meta_main.timestamp_eof, parallax.motion_speed(sm['carState']),
+                                sm['controlsState'].curvature)
+          sample = parallax.request(px_mode, sm, meta_main, meta_extra, px_calibrated, inference_started)
+          audio = px_sensors.read_audio(active=sample is not None, defer=getattr(model, 'active', False))
+          model.parallax_input = None
+          if sample is not None:
+            model.parallax_input = partial(px_sensors.prepare, sample, buf_extra, dc.ecam.intrinsics, device_from_calib_euler, audio)
+      else:
+        px_sensors.read_audio(active=False)
+        if hasattr(model, 'parallax_input'):
+          model.noo_motion = None
+          model.parallax_input = None
     prepared_messages = []
     early_settings = []
     settings_ms = 0.
-    setup_model = model if parallax_enabled and hasattr(model, 'frame_setup') else None
+    setup_model = model if parallax_runtime and px_model_active and hasattr(model, 'frame_setup') else None
     if setup_model is not None:
       def setup_output():
         model_event = messaging.new_message('modelV2')
@@ -652,7 +662,7 @@ def main(demo=False):
 
       action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego, lat_smooth_seconds_dynamic, vEgoStopping)
       post.mark("action")
-      if parallax_enabled:
+      if parallax_runtime and (px_model_active or '_parallax' in model_output or '_noo' in model_output or '_ready_forecast' in model_output):
         parallax.publish(model_output, action, px_mode, sm, meta_main, meta_extra, px_calibrated, inference_started)
         observation = model_output.pop('_ready_forecast', None)
         corrections = model_output.pop('_noo', None)
